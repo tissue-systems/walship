@@ -141,6 +141,9 @@ impl Persisted {
 /// between steps and is taken out while a step runs, so the track's lock is
 /// never held across I/O.
 struct Job {
+    /// The `Track::id` this job belongs to. A step only writes the state file
+    /// while that track is still the one registered under the name.
+    track: u64,
     persisted: Persisted,
     /// Frames posted this generation, acknowledged or not.
     sent: u32,
@@ -159,8 +162,9 @@ struct Job {
 }
 
 impl Job {
-    fn new(persisted: Persisted) -> Self {
+    fn new(track: u64, persisted: Persisted) -> Self {
         Self {
+            track,
             persisted,
             sent: 0,
             handle: None,
@@ -205,6 +209,10 @@ impl Job {
 }
 
 struct Track {
+    /// Unique for the life of the shipper. `forget` followed by `track` makes
+    /// a new track with a new id, so a step still out on the old one can tell
+    /// when it returns that the name now belongs to a different file.
+    id: u64,
     /// Bumped by `reset`. A step that started under an older epoch drops its
     /// handle when it returns, because the file was replaced underneath it.
     epoch: u64,
@@ -239,6 +247,8 @@ struct Inner {
     queue: VecDeque<String>,
     stopping: bool,
     peer: PeerView,
+    /// The last `Track::id` handed out.
+    last_track_id: u64,
 }
 
 enum Outcome {
@@ -633,9 +643,24 @@ impl Shared {
             .unwrap_or_else(Persisted::fresh)
     }
 
+    /// Writes the state file. Callers hold the inner lock and have just seen
+    /// the track; a step, which runs without the lock, uses `save`.
     fn persist(&self, name: &str, p: &Persisted) -> Result<()> {
         write_atomic(&self.state_path(name), &serde_json::to_vec(p)?)?;
         Ok(())
+    }
+
+    /// Writes the state file from a step, unless the database was forgotten
+    /// while the step ran. The check and the write happen under the inner
+    /// lock, and `forget` removes the file under the same lock, so a step that
+    /// finishes after `forget` can't bring the file back for a later `track`
+    /// to load.
+    fn save(&self, name: &str, track: u64, p: &Persisted) -> Result<()> {
+        let inner = lock(&self.inner);
+        if inner.tracks.get(name).is_none_or(|t| t.id != track) {
+            return Ok(());
+        }
+        self.persist(name, p)
     }
 
     fn stop(&self) {
@@ -661,11 +686,14 @@ impl Shared {
         }
         let mut inner = lock(&self.inner);
         if !inner.tracks.contains_key(name) {
-            let job = Job::new(self.load(name));
+            inner.last_track_id += 1;
+            let id = inner.last_track_id;
+            let job = Job::new(id, self.load(name));
             let last_seen = Some(self.describe(name, &job, Instant::now()));
             inner.tracks.insert(
                 name.to_owned(),
                 Track {
+                    id,
                     epoch: 0,
                     busy: false,
                     queued: false,
@@ -730,8 +758,9 @@ impl Shared {
             let mut inner = lock(&self.inner);
             inner.tracks.remove(name);
             inner.queue.retain(|n| n != name);
+            // Under the lock, so it can't interleave with a step's `save`.
+            let _ = std::fs::remove_file(self.state_path(name));
         }
-        let _ = std::fs::remove_file(self.state_path(name));
         self.drop_peer_replica(name);
     }
 
@@ -923,7 +952,7 @@ impl Shared {
 
     fn worker(&self) {
         loop {
-            let (name, epoch, mut job) = {
+            let (name, id, epoch, mut job) = {
                 let mut inner = lock(&self.inner);
                 loop {
                     if inner.stopping {
@@ -940,7 +969,7 @@ impl Shared {
                         let Some(job) = t.job.take() else { continue };
                         t.busy = true;
                         t.rerun = false;
-                        break (name, t.epoch, job);
+                        break (name, t.id, t.epoch, job);
                     }
                     inner = self
                         .work
@@ -954,8 +983,10 @@ impl Shared {
             let mut inner = lock(&self.inner);
             let now = Instant::now();
             let row = self.describe(&name, &job, now);
-            // Forgotten while it was stepping.
-            let Some(t) = inner.tracks.get_mut(&name) else {
+            // Forgotten while it was stepping, and maybe tracked again since:
+            // a new track is a different file with its own job, so this job
+            // is dropped either way.
+            let Some(t) = inner.tracks.get_mut(&name).filter(|t| t.id == id) else {
                 continue;
             };
             t.busy = false;
@@ -1052,22 +1083,22 @@ impl Shared {
                 p.folded = 0;
                 p.salt = salt;
                 job.sent = 0;
-                self.persist(name, p)?;
+                self.save(name, job.track, p)?;
             } else {
                 p.needs_base = true;
-                self.persist(name, p)?;
+                self.save(name, job.track, p)?;
                 return Ok(Outcome::More);
             }
         }
         if p.salt.is_none() && salt.is_some() && head > 0 {
             p.salt = salt;
-            self.persist(name, p)?;
+            self.save(name, job.track, p)?;
         }
         if head >= WAL_CAP_FRAMES {
             // Readers kept every checkpoint from completing. Fold it the hard
             // way and send a base.
             p.needs_base = true;
-            self.persist(name, p)?;
+            self.save(name, job.track, p)?;
             return Ok(Outcome::More);
         }
 
@@ -1122,7 +1153,7 @@ impl Shared {
                 job.head = 0;
                 job.handle = None;
                 job.last_error = None;
-                let _ = self.persist(name, &job.persisted);
+                let _ = self.save(name, job.track, &job.persisted);
                 job.away = Some(owner);
                 true
             }
@@ -1154,7 +1185,7 @@ impl Shared {
         let snapshot = Snapshot::take(db, &self.snapshot_dir, name)?;
 
         job.next_generation();
-        self.persist(name, &job.persisted)?;
+        self.save(name, job.track, &job.persisted)?;
 
         let generation = job.persisted.generation;
         let url = format!("{}/base?generation={generation}", self.replica_url(name));
@@ -1182,7 +1213,7 @@ impl Shared {
             )));
         }
         job.persisted.needs_base = false;
-        self.persist(name, &job.persisted)?;
+        self.save(name, job.track, &job.persisted)?;
         self.recovered(name, job);
         tracing::info!(db = name, "rebased at generation {generation}");
         Ok(Outcome::More)
@@ -1205,12 +1236,12 @@ impl Shared {
         if ck.checkpointed > head {
             // Frames the peer never saw went into the main file.
             p.needs_base = true;
-            self.persist(name, p)?;
+            self.save(name, job.track, p)?;
             return Ok(Outcome::More);
         }
         if ck.log == head && ck.checkpointed == head {
             p.folded = head;
-            self.persist(name, p)?;
+            self.save(name, job.track, p)?;
             return Ok(Outcome::Idle);
         }
         if ck.log > head {
@@ -1254,7 +1285,7 @@ impl Shared {
                 job.consecutive_mismatches = 0;
                 if info.frames != job.persisted.acked {
                     job.persisted.acked = info.frames;
-                    self.persist(name, &job.persisted)?;
+                    self.save(name, job.track, &job.persisted)?;
                 }
                 self.recovered(name, job);
                 Ok(if to < head {
@@ -1281,7 +1312,7 @@ impl Shared {
                 if let Some(frames) = resume_at {
                     job.persisted.acked = frames;
                     job.sent = frames;
-                    self.persist(name, &job.persisted)?;
+                    self.save(name, job.track, &job.persisted)?;
                     return Ok(Outcome::More);
                 }
                 job.consecutive_mismatches = 0;
@@ -1290,7 +1321,7 @@ impl Shared {
                     refusal.error
                 ));
                 job.persisted.needs_base = true;
-                self.persist(name, &job.persisted)?;
+                self.save(name, job.track, &job.persisted)?;
                 Ok(Outcome::More)
             }
             StatusCode::SERVICE_UNAVAILABLE => Ok(Outcome::Retry(BACKOFF_MIN)),
@@ -1333,7 +1364,7 @@ impl Shared {
             return;
         }
         job.next_generation();
-        let _ = self.persist(name, &job.persisted);
+        let _ = self.save(name, job.track, &job.persisted);
         tracing::warn!(
             db = name,
             "WAL passed {WAL_CAP_FRAMES} frames, folded it; the peer gets a base"
