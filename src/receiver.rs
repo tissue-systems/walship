@@ -624,10 +624,16 @@ fn check_base(path: &Path) -> Result<()> {
 
 /// Checks a batch on its own, before any of it is applied: every frame names
 /// a real page, carries the same salt, and chains its checksum from the frame
-/// before it the way SQLite wrote it; and no frame names a page past the
-/// database size its transaction's commit frame gives. A frame damaged in
-/// transit, or a batch put together wrong, is refused instead of landing in
-/// the replica.
+/// before it the way SQLite wrote it; and no commit frame names a page past
+/// the database size it gives. A frame damaged in transit, or a batch put
+/// together wrong, is refused instead of landing in the replica.
+///
+/// Earlier frames of a transaction may name pages past its commit size, and
+/// that's valid WAL. SQLite leaves the pages past the new end out of the
+/// commit write only; pages spilled to the log earlier in the same
+/// transaction, under cache pressure, stay there. A big DELETE with
+/// `auto_vacuum=FULL`, or `PRAGMA incremental_vacuum`, leaves such frames,
+/// and no reader ever looks at them.
 ///
 /// Returns the checksum byte order the batch was written in, or `None` for a
 /// one-frame batch, which has nothing inside it to chain.
@@ -635,7 +641,6 @@ fn check_batch(body: &[u8], frame_len: usize) -> Result<Option<bool>, Reject> {
     let frames: Vec<&[u8]> = body.chunks_exact(frame_len).collect();
     let salt = wal::frame_salt(frames[0]);
     let mut big_endian = None;
-    let mut txn_max = 0u32;
     for (i, frame) in frames.iter().enumerate() {
         let pgno = wal::page_no(frame);
         if pgno == 0 {
@@ -646,15 +651,11 @@ fn check_batch(body: &[u8], frame_len: usize) -> Result<Option<bool>, Reject> {
                 "frame {i} of the batch has a different salt"
             )));
         }
-        txn_max = txn_max.max(pgno);
         let size = wal::size_after(frame);
-        if size > 0 {
-            if txn_max > size {
-                return Err(Reject::Bad(format!(
-                    "frame {i} of the batch commits a {size}-page database but its transaction writes page {txn_max}"
-                )));
-            }
-            txn_max = 0;
+        if size > 0 && pgno > size {
+            return Err(Reject::Bad(format!(
+                "frame {i} of the batch commits a {size}-page database but writes page {pgno}"
+            )));
         }
         if i == 0 {
             continue;
@@ -846,7 +847,7 @@ mod tests {
         bad("page 0", &|b| {
             b[flen..flen + 4].copy_from_slice(&0u32.to_be_bytes())
         });
-        // A commit frame whose size is smaller than a page its transaction wrote.
+        // A commit frame whose size is smaller than the page it writes.
         bad("commit size", &|b| {
             let last = b.len() - flen;
             b[last..last + 4].copy_from_slice(&999u32.to_be_bytes());
@@ -873,6 +874,62 @@ mod tests {
             head2
         );
         assert_eq!(rows(&read_only(&rx.db_path("x"))), 3);
+    }
+
+    #[test]
+    fn frames_spilled_past_the_commit_size_are_accepted() {
+        let dir = scratch("spill");
+        let src = RawDb::open(&dir.join("src.db"), BUSY_TIMEOUT).unwrap();
+        src.disable_checkpoint().unwrap();
+        // The handle has the file in WAL mode already, so the setting takes a
+        // VACUUM to stick.
+        src.exec("PRAGMA auto_vacuum=FULL").unwrap();
+        src.exec("VACUUM").unwrap();
+        src.exec("PRAGMA cache_size=10").unwrap();
+        assert_eq!(src.query_u32("PRAGMA auto_vacuum").unwrap(), 1);
+        let ps = src.page_size().unwrap();
+        let rx = Receiver::new(dir.join("replicas")).unwrap();
+        let staged = rx.staging_path("x");
+        std::fs::write(&staged, b"").unwrap();
+        rx.install_base("x", &staged, 1).unwrap();
+
+        src.exec("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)")
+            .unwrap();
+        src.exec(
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 2000) \
+             INSERT INTO t(v) SELECT printf('%01000d', i) FROM n",
+        )
+        .unwrap();
+        // More dirty pages than the cache holds, so some go to the log before
+        // the commit, which then shrinks the file below them.
+        src.exec("BEGIN").unwrap();
+        src.exec("UPDATE t SET v = printf('%01000d', -id)").unwrap();
+        src.exec("DELETE FROM t WHERE id > 20").unwrap();
+        src.exec("COMMIT").unwrap();
+        let head = src.head(BUSY_TIMEOUT).unwrap().unwrap();
+        let body = frames(&src, 1, head, ps);
+        let flen = wal::FRAME_HEADER + ps as usize;
+
+        // The log really has a frame past its transaction's commit size, or
+        // this test proves nothing.
+        let mut txn_max = 0;
+        let mut spilled = false;
+        for frame in body.chunks_exact(flen) {
+            txn_max = txn_max.max(wal::page_no(frame));
+            let size = wal::size_after(frame);
+            if size > 0 {
+                spilled |= txn_max > size;
+                txn_max = 0;
+            }
+        }
+        assert!(
+            spilled,
+            "no spilled frame past a commit size in {head} frames"
+        );
+
+        let s = rx.apply_frames("x", 1, 1, ps, &body).unwrap();
+        assert_eq!(s.frames, head);
+        assert_eq!(rows(&read_only(&rx.db_path("x"))), 20);
     }
 
     #[test]

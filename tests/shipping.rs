@@ -3,7 +3,10 @@
 use std::{
     collections::HashMap,
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
     time::{Duration, Instant},
 };
 
@@ -20,8 +23,39 @@ struct Pair {
     root: PathBuf,
 }
 
+/// Holds back the reply to one `/frames` request, after the receiver has
+/// applied it, so a test can act while the shipper's step is still out.
+#[derive(Default)]
+struct Gate {
+    armed: AtomicBool,
+    held: AtomicBool,
+    open: AtomicBool,
+    replied: AtomicBool,
+}
+
+impl Gate {
+    fn arm(&self) {
+        self.open.store(false, Ordering::SeqCst);
+        self.held.store(false, Ordering::SeqCst);
+        self.replied.store(false, Ordering::SeqCst);
+        self.armed.store(true, Ordering::SeqCst);
+    }
+
+    fn release(&self) {
+        self.open.store(true, Ordering::SeqCst);
+    }
+}
+
 impl Pair {
     fn new(test: &str) -> Self {
+        Self::build(test, None)
+    }
+
+    fn gated(test: &str, gate: &Arc<Gate>) -> Self {
+        Self::build(test, Some(Arc::clone(gate)))
+    }
+
+    fn build(test: &str, gate: Option<Arc<Gate>>) -> Self {
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
@@ -32,7 +66,26 @@ impl Pair {
         let primary = root.join("primary");
         std::fs::create_dir_all(&primary).unwrap();
         let receiver = Arc::new(Receiver::new(root.join("replicas")).unwrap());
-        let app = Routes::new(Arc::clone(&receiver)).token("t").into_router();
+        let mut app = Routes::new(Arc::clone(&receiver)).token("t").into_router();
+        if let Some(gate) = gate {
+            app = app.layer(axum::middleware::from_fn(
+                move |req: axum::extract::Request, next: axum::middleware::Next| {
+                    let gate = Arc::clone(&gate);
+                    async move {
+                        let frames = req.uri().path().ends_with("/frames");
+                        let resp = next.run(req).await;
+                        if frames && gate.armed.swap(false, Ordering::SeqCst) {
+                            gate.held.store(true, Ordering::SeqCst);
+                            while !gate.open.load(Ordering::SeqCst) {
+                                tokio::time::sleep(Duration::from_millis(10)).await;
+                            }
+                            gate.replied.store(true, Ordering::SeqCst);
+                        }
+                        resp
+                    }
+                },
+            ));
+        }
         let listener = rt
             .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
             .unwrap();
@@ -252,5 +305,91 @@ fn a_wrong_token_is_refused() {
             .is_some_and(|e| e.contains("401"))
     });
     assert!(pair.receiver.status("src").is_none());
+    shipper.shutdown();
+}
+
+/// `forget` while a step is out, then `track` under the same name for a new
+/// file. The step that comes back belongs to the old file: it must not write
+/// the forgotten state file back, and it must not hand its job to the new
+/// track, which would ship the new file's frames on the old file's stream.
+#[test]
+fn a_step_out_during_forget_does_not_come_back() {
+    let gate = Arc::new(Gate::default());
+    let pair = Pair::gated("forget-mid-step", &gate);
+    let state = |name: &str| {
+        pair.primary
+            .join(".walship/state")
+            .join(format!("{name}.json"))
+    };
+    // One worker, so the new track can't step until the old step returns.
+    let shipper = pair
+        .shipper()
+        .workers(1)
+        .start(pair.rt.handle().clone())
+        .unwrap();
+    let settled = |name: &str| {
+        shipper
+            .status()
+            .databases
+            .iter()
+            .any(|d| d.name == name && !d.stepping && !d.needs_base && d.pending == 0)
+    };
+
+    // Forgotten mid-step, not tracked again: the state file stays gone.
+    let db = pair.create("a");
+    insert(&db, 1);
+    shipper.track("a");
+    wait_for("a replicated", 20, || {
+        pair.replica_rows("a") == Some(1) && settled("a")
+    });
+    gate.arm();
+    insert(&db, 1);
+    shipper.wake("a");
+    wait_for("a's step held", 20, || gate.held.load(Ordering::SeqCst));
+    shipper.forget("a");
+    assert!(!state("a").exists());
+    gate.release();
+    wait_for("a's reply", 20, || gate.replied.load(Ordering::SeqCst));
+    // The worker writes state right after the reply. Give it the time.
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(
+        !state("a").exists(),
+        "a forgotten database's state file came back"
+    );
+
+    // Forgotten mid-step and tracked again for a new file.
+    let db = pair.create("b");
+    insert(&db, 1);
+    shipper.track("b");
+    wait_for("b replicated", 20, || {
+        pair.replica_rows("b") == Some(1) && settled("b")
+    });
+    let old_generation = pair.receiver.status("b").unwrap().generation;
+    gate.arm();
+    insert(&db, 1);
+    shipper.wake("b");
+    wait_for("b's step held", 20, || gate.held.load(Ordering::SeqCst));
+    shipper.forget("b");
+    wait_for("b's replica deleted", 20, || {
+        pair.receiver.status("b").is_none()
+    });
+    drop(db);
+    for ext in ["db", "db-wal", "db-shm"] {
+        let _ = std::fs::remove_file(pair.primary.join(format!("b.{ext}")));
+    }
+    let db = pair.create("b");
+    insert(&db, 3);
+    shipper.track("b");
+    gate.release();
+    wait_for("the new b replicated", 20, || {
+        pair.replica_rows("b") == Some(3) && settled("b")
+    });
+    // The new track starts from nothing and its first base is generation 1.
+    // The old job would have carried on from the old generation.
+    let replica = pair.receiver.status("b").unwrap();
+    assert_eq!(
+        replica.generation, 1,
+        "the new b went out on the old stream (old generation {old_generation})"
+    );
     shipper.shutdown();
 }

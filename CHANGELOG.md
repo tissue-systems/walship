@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased
+
+A commit frame's size is checked only against the page that frame writes,
+not against every page its transaction wrote. Pages a transaction spilled to
+the log under cache pressure and then cut off by shrinking the file are valid
+WAL, and 0.1.2 refused them with a 400 that the shipper retried forever. A big
+DELETE with `auto_vacuum=FULL` was enough to stop a replica for good.
+
+`forget` while a step was out let that step write the forgotten state file
+back when it finished, and if the name was tracked again in the meantime, the
+step handed its job to the new track. The new file's frames could then go out
+on the old file's stream. A step from a forgotten track now drops its job and
+writes no state.
+
 ## 0.1.2 (2026-11-18)
 
 The receiver checks every batch before applying any of it. Each frame has to
