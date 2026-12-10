@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.1.3 (2026-12-09)
 
 A commit frame's size is checked only against the page that frame writes,
 not against every page its transaction wrote. Pages a transaction spilled to
